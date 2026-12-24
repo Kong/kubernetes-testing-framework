@@ -6,15 +6,18 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"strings"
 	"time"
 
 	"github.com/blang/semver/v4"
+	"github.com/samber/lo"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/watch"
+	"k8s.io/client-go/kubernetes"
 
 	"github.com/kong/kubernetes-testing-framework/internal/utils"
 	"github.com/kong/kubernetes-testing-framework/pkg/clusters"
@@ -47,6 +50,9 @@ type Addon struct {
 	grafanaEnabled    bool
 	jaegerEnabled     bool
 	kialiEnabled      bool
+
+	hub         string
+	installArgs []string
 }
 
 // New produces a new clusters.Addon for Kong but uses a very opionated set of
@@ -132,8 +138,11 @@ func (a *Addon) Deploy(ctx context.Context, cluster clusters.Cluster) error {
 		istioCTLImage,
 		a.istioVersion.String(),
 		"istioctl x precheck",
-		"istioctl install -y",
+		a.installCommand(),
 	)
+	// Limit the number of retries, so that a broken installation results in a failed
+	// job (reported back to the caller) instead of retrying forever.
+	a.istioDeployJob.Spec.BackoffLimit = lo.ToPtr(istioDeployJobBackoffLimit)
 
 	// create the configmap script in the admin namespace
 	var err error
@@ -149,34 +158,132 @@ func (a *Addon) Deploy(ctx context.Context, cluster clusters.Cluster) error {
 		return err
 	}
 
-	const jobWaitTime = time.Second
-
-	// wait for the job to complete
-	var deployJobCompleted bool
-	for !deployJobCompleted {
-		select {
-		case <-ctx.Done():
-			return fmt.Errorf("context completed while waiting for istio deployment job to finish: %w", ctx.Err())
-		default:
-			a.istioDeployJob, err = cluster.Client().BatchV1().Jobs(utils.AdminNamespace).Get(ctx, a.istioDeployJob.Name, metav1.GetOptions{})
-			if err != nil {
-				return err
-			}
-			if a.istioDeployJob.Status.Succeeded > 0 {
-				deployJobCompleted = true
-			} else {
-				select {
-				case <-time.After(jobWaitTime):
-					continue
-				case <-ctx.Done():
-					continue // this will return an error in the next iteration
-				}
-			}
-		}
+	if err := a.waitForDeployJob(ctx, cluster.Client()); err != nil {
+		return err
 	}
 
 	// deploy any additional addons or extra components if the caller configured for them
 	return a.deployExtras(ctx, cluster)
+}
+
+// installCommand returns the `istioctl install` command (with all configured
+// arguments) used to deploy Istio.
+func (a *Addon) installCommand() string {
+	args := []string{"istioctl", "install", "-y"}
+	if a.hub != "" {
+		args = append(args, "--set", "hub="+a.hub)
+	}
+	args = append(args, a.installArgs...)
+	return strings.Join(args, " ")
+}
+
+// waitForDeployJob waits for the Istio deployment job to succeed. It returns an error
+// (including the logs of the job's pods) if the job fails or the context is done
+// before the job succeeds.
+func (a *Addon) waitForDeployJob(ctx context.Context, client kubernetes.Interface) error {
+	const jobWaitTime = time.Second
+
+	ticker := time.NewTicker(jobWaitTime)
+	defer ticker.Stop()
+
+	jobName := a.istioDeployJob.Name
+	for {
+		job, err := client.BatchV1().Jobs(utils.AdminNamespace).Get(ctx, jobName, metav1.GetOptions{})
+		if err != nil {
+			if ctx.Err() != nil {
+				return a.deployJobError(ctx, client, fmt.Errorf("context completed while waiting for istio deployment job to finish: %w", ctx.Err()))
+			}
+			return err
+		}
+		a.istioDeployJob = job
+
+		if job.Status.Succeeded > 0 {
+			return nil
+		}
+		if failed, reason := isJobFailed(job); failed {
+			return a.deployJobError(ctx, client, fmt.Errorf("istio deployment job %s/%s failed: %s", utils.AdminNamespace, jobName, reason))
+		}
+
+		select {
+		case <-ctx.Done():
+			return a.deployJobError(ctx, client, fmt.Errorf("context completed while waiting for istio deployment job to finish: %w", ctx.Err()))
+		case <-ticker.C:
+		}
+	}
+}
+
+// isJobFailed returns true (with the reason) if the provided job has failed.
+func isJobFailed(job *batchv1.Job) (bool, string) {
+	for _, cond := range job.Status.Conditions {
+		if cond.Type == batchv1.JobFailed && cond.Status == corev1.ConditionTrue {
+			return true, fmt.Sprintf("%s: %s", cond.Reason, cond.Message)
+		}
+	}
+	return false, ""
+}
+
+// deployJobError wraps the provided error with the logs and statuses of the Istio
+// deployment job's pods, to make the reason of a failed deployment visible.
+func (a *Addon) deployJobError(ctx context.Context, client kubernetes.Interface, err error) error {
+	// the provided context might be already done, use a separate one for collecting diagnostics
+	diagCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), deployJobDiagnosticsTimeout)
+	defer cancel()
+
+	diag, diagErr := collectJobPodsDiagnostics(diagCtx, client, utils.AdminNamespace, a.istioDeployJob.Name)
+	if diagErr != nil {
+		return fmt.Errorf("%w (failed to collect istio deployment job pods diagnostics: %w)", err, diagErr)
+	}
+	return fmt.Errorf("%w\n%s", err, diag)
+}
+
+// collectJobPodsDiagnostics returns the statuses and logs of all containers of
+// all pods of the provided job.
+func collectJobPodsDiagnostics(ctx context.Context, client kubernetes.Interface, namespace, jobName string) (string, error) {
+	pods, err := client.CoreV1().Pods(namespace).List(ctx, metav1.ListOptions{
+		LabelSelector: "job-name=" + jobName,
+	})
+	if err != nil {
+		return "", err
+	}
+	if len(pods.Items) == 0 {
+		return fmt.Sprintf("no pods found for job %s/%s", namespace, jobName), nil
+	}
+
+	out := new(strings.Builder)
+	for _, pod := range pods.Items {
+		fmt.Fprintf(out, "pod %s/%s phase: %s\n", pod.Namespace, pod.Name, pod.Status.Phase)
+		for _, cs := range pod.Status.ContainerStatuses {
+			fmt.Fprintf(out, "container %s: restarts=%d", cs.Name, cs.RestartCount)
+			if w := cs.State.Waiting; w != nil {
+				fmt.Fprintf(out, " waiting=%s (%s)", w.Reason, w.Message)
+			}
+			if t := cs.State.Terminated; t != nil {
+				fmt.Fprintf(out, " terminated=%s exitCode=%d", t.Reason, t.ExitCode)
+			}
+			out.WriteString("\n")
+
+			// logs from the previous (failed) run are the most interesting ones,
+			// as the current one might be just starting or waiting for a restart
+			if cs.RestartCount > 0 {
+				writeContainerLogs(ctx, out, client, pod.Namespace, pod.Name, cs.Name, true)
+			}
+			writeContainerLogs(ctx, out, client, pod.Namespace, pod.Name, cs.Name, false)
+		}
+	}
+	return out.String(), nil
+}
+
+func writeContainerLogs(ctx context.Context, out *strings.Builder, client kubernetes.Interface, namespace, pod, container string, previous bool) {
+	logs, err := client.CoreV1().Pods(namespace).GetLogs(pod, &corev1.PodLogOptions{
+		Container: container,
+		Previous:  previous,
+		TailLines: lo.ToPtr(deployJobLogsTailLines),
+	}).DoRaw(ctx)
+	if err != nil {
+		fmt.Fprintf(out, "failed to get logs (previous=%t): %v\n", previous, err)
+		return
+	}
+	fmt.Fprintf(out, "logs (previous=%t):\n%s\n", previous, logs)
 }
 
 func (a *Addon) Delete(ctx context.Context, cluster clusters.Cluster) error {
@@ -237,6 +344,18 @@ const (
 	//
 	// See: https://hub.docker.com/r/istio/istioctl
 	istioCTLImage = "istio/istioctl"
+
+	// istioDeployJobBackoffLimit is the number of retries of the Istio deployment
+	// job before it's considered failed.
+	istioDeployJobBackoffLimit int32 = 2
+
+	// deployJobDiagnosticsTimeout is the timeout for collecting diagnostics
+	// of a failed Istio deployment job.
+	deployJobDiagnosticsTimeout = 30 * time.Second
+
+	// deployJobLogsTailLines is the number of log lines collected from each
+	// container of a failed Istio deployment job.
+	deployJobLogsTailLines int64 = 100
 )
 
 // -----------------------------------------------------------------------------

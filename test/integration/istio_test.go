@@ -26,6 +26,8 @@ func TestIstioAddonDeployment(t *testing.T) {
 	t.Log("deploying the test cluster and environment")
 	metallbAddon := metallb.New()
 	istioAddon := istio.NewBuilder().
+		// Istio >= 1.30 defaults to registry.istio.io/release which denies anonymous pulls.
+		WithHub("docker.io/istio").
 		WithPrometheus().
 		WithGrafana().
 		WithJaeger().

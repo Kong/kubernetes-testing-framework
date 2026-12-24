@@ -16,6 +16,9 @@ type Builder struct {
 	grafanaEnabled    bool
 	jaegerEnabled     bool
 	kialiEnabled      bool
+
+	hub         string
+	installArgs []string
 }
 
 // NewBuilder provides a new Builder object for configuring Istio cluster addons.
@@ -28,6 +31,25 @@ func NewBuilder() *Builder {
 // WithVersion configures the specific version of Istio which should be deployed.
 func (b *Builder) WithVersion(version semver.Version) *Builder {
 	b.istioVersion = version
+	return b
+}
+
+// WithHub configures the container image hub (registry) from which Istio
+// images (e.g. pilot, proxyv2) are pulled, e.g. "docker.io/istio".
+// It's passed to `istioctl install` as `--set hub=<hub>`.
+//
+// This is useful e.g. for Istio >= 1.30 which defaults to registry.istio.io/release.
+func (b *Builder) WithHub(hub string) *Builder {
+	b.hub = hub
+	return b
+}
+
+// WithInstallArgs configures additional arguments passed to `istioctl install`,
+// e.g. "--readiness-timeout=3m" or "--set", "values.global.imagePullPolicy=IfNotPresent".
+// Arguments are put verbatim into a bash script, so they must be properly quoted
+// if they contain characters interpreted by the shell.
+func (b *Builder) WithInstallArgs(args ...string) *Builder {
+	b.installArgs = append(b.installArgs, args...)
 	return b
 }
 
@@ -74,5 +96,8 @@ func (b *Builder) Build() *Addon {
 		grafanaEnabled:    b.grafanaEnabled,
 		jaegerEnabled:     b.jaegerEnabled,
 		kialiEnabled:      b.kialiEnabled,
+
+		hub:         b.hub,
+		installArgs: append([]string(nil), b.installArgs...),
 	}
 }

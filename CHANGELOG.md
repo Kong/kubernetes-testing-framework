@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- Istio addon: add `WithHub()` and `WithInstallArgs()` builder options to configure
+  the image hub and additional arguments of `istioctl install`. Istio >= 1.30 defaults
+  to `registry.istio.io/release` hub, which denies anonymous pulls, use
+  `WithHub("docker.io/istio")` to pull Istio images from Docker Hub.
+- Istio addon: fail the deployment (with logs of the deployment job's pods) when the
+  Istio deployment job fails or the context is done, instead of waiting indefinitely.
+
 ## v0.53.0
 
 - Update dependencies.
